@@ -3,7 +3,10 @@
 //! Grammar (Phase 2):
 //!   pipeline  := command ('|' command)*
 //!   command   := word (redirect)* (word (redirect)*)*
-//!   redirect  := ('>' | '>>' | '<' | '2>' | '2>>' | '2>&1') word
+//!   redirect  := ('>' | '>>' | '<' | '2>' | '2>>') word | '2>&1' | '>&2'
+//!
+//! Every stage of a pipeline must name a command: `| wc`, `echo |` and
+//! `a || b` are syntax errors rather than silently dropped stages.
 //!   word      := unquoted | single_quoted | double_quoted
 //!
 //! Single-quoted: literal, no escapes.
@@ -27,8 +30,12 @@ pub enum RedirectKind {
     StderrOutput,
     /// `2>> file`
     StderrAppend,
-    /// `2>&1`
+    /// `2>&1` — stderr goes where stdout currently goes. The target word
+    /// holds the descriptor after `&` and must be `1`.
     StderrMerge,
+    /// `>&2` — stdout goes where stderr currently goes. The target word must
+    /// be `2`.
+    StdoutMerge,
 }
 
 /// A single redirection directive.
@@ -209,9 +216,9 @@ impl Tokenizer {
                         Ok(Token::Redirect(RedirectKind::Append))
                     } else if self.peek() == Some('&') {
                         self.advance();
-                        // Next token (the fd number, typically "1") is
-                        // consumed by the parser as a word target.
-                        Ok(Token::Redirect(RedirectKind::StderrMerge))
+                        // `>&N`: the descriptor number is consumed by the
+                        // parser as the target word (normally "2").
+                        Ok(Token::Redirect(RedirectKind::StdoutMerge))
                     } else {
                         Ok(Token::Redirect(RedirectKind::Output))
                     }
@@ -290,14 +297,24 @@ pub fn parse_line(input: &str) -> Result<Pipeline, ParseError> {
                     redirects.push(Redirect { kind, target });
                 }
                 Token::Pipe => {
-                    if !argv.is_empty() || !redirects.is_empty() {
-                        pipeline
-                            .commands
-                            .push(SimpleCommand { argv, redirects });
+                    if argv.is_empty() {
+                        return Err(ParseError {
+                            message: "syntax error: missing command before `|`".into(),
+                            offset: tok.pos,
+                        });
                     }
+                    pipeline
+                        .commands
+                        .push(SimpleCommand { argv, redirects });
                     break true;
                 }
                 Token::Newline | Token::Eof => {
+                    if argv.is_empty() && !pipeline.commands.is_empty() {
+                        return Err(ParseError {
+                            message: "syntax error: missing command after `|`".into(),
+                            offset: tok.pos,
+                        });
+                    }
                     if !argv.is_empty() || !redirects.is_empty() {
                         pipeline
                             .commands
@@ -429,6 +446,35 @@ mod tests {
     fn test_unterminated_double_quote() {
         let result = parse_line(r#"echo "unfinished"#);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_stdout_merge_is_distinct_from_stderr_merge() {
+        let p = parse_line("echo oops >&2").unwrap();
+        assert_eq!(p.commands[0].argv, vec!["echo", "oops"]);
+        assert_eq!(p.commands[0].redirects[0].kind, RedirectKind::StdoutMerge);
+        assert_eq!(p.commands[0].redirects[0].target, "2");
+        let p = parse_line("cmd 2>&1").unwrap();
+        assert_eq!(p.commands[0].redirects[0].kind, RedirectKind::StderrMerge);
+        assert_eq!(p.commands[0].redirects[0].target, "1");
+    }
+
+    #[test]
+    fn test_three_stage_pipeline_with_redirects() {
+        let p = parse_line("cat < in | wc -l 2>&1 | head -n 1 >> out").unwrap();
+        assert_eq!(p.commands.len(), 3);
+        assert_eq!(p.commands[0].redirects[0].kind, RedirectKind::Input);
+        assert_eq!(p.commands[1].argv, vec!["wc", "-l"]);
+        assert_eq!(p.commands[2].redirects[0].kind, RedirectKind::Append);
+        assert_eq!(p.commands[2].redirects[0].target, "out");
+    }
+
+    #[test]
+    fn test_empty_pipeline_stages_are_syntax_errors() {
+        for line in ["| wc", "echo a |", "echo a | | wc", "a || b", "> out | wc"] {
+            let error = parse_line(line).err().unwrap_or_else(|| panic!("{line} parsed"));
+            assert!(error.message.starts_with("syntax error"), "{line}: {}", error.message);
+        }
     }
 
     #[test]

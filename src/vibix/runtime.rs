@@ -99,12 +99,16 @@ pub fn syscall_exit(code: i32) -> ! {
     loop { core::hint::spin_loop(); }
 }
 
+/// The kernel blocked the caller and resumed it with -EAGAIN; retry the call
+/// (VIBIX `SYSCALL.md`, "Blocking calls").
+const EAGAIN: isize = 11;
+
 fn decode_read(result: isize, byte: u8) -> Option<u8> {
     if result == 1 { Some(byte) } else { None }
 }
 
 fn read_should_retry(result: isize) -> bool {
-    result == 0
+    result == -EAGAIN
 }
 
 pub struct VibixReader;
@@ -114,9 +118,8 @@ impl ReadChar for VibixReader {
             let mut byte = [0u8; 1];
             let result = syscall_read(0, &mut byte);
             if read_should_retry(result) {
-                // VIBIX blocks the task for input, then resumes this syscall
-                // with a zero-byte result. Retry to consume the queued byte.
-                core::hint::spin_loop();
+                // VIBIX blocked the task until input arrived. Retry to
+                // consume it. 0 is end of file (Ctrl-D, or a closed pipe).
                 continue;
             }
             return decode_read(result, byte[0]);
@@ -130,13 +133,14 @@ impl WriteStr for VibixWriter {
         let mut written = 0;
         while written < text.len() {
             let count = syscall_write(1, &text.as_bytes()[written..]);
+            if count == -EAGAIN { continue; }
             if count <= 0 { break; }
             written += count as usize;
         }
     }
 
     fn write_char(&mut self, character: u8) {
-        let _ = syscall_write(1, &[character]);
+        while syscall_write(1, &[character]) == -EAGAIN {}
     }
 
     fn flush(&mut self) {}
@@ -154,8 +158,9 @@ mod tests {
     }
 
     #[test]
-    fn zero_byte_read_is_a_retry_condition_on_vibix() {
-        assert!(read_should_retry(0));
+    fn only_eagain_is_a_retry_condition_on_vibix() {
+        assert!(read_should_retry(-11));
+        assert!(!read_should_retry(0), "0 is end of file");
         assert!(!read_should_retry(-1));
     }
 }

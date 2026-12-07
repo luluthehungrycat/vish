@@ -13,14 +13,19 @@
 //!   RAX cleared. The wrapper below therefore saves the callee-saved
 //!   registers on the user stack around every `syscall`.
 //!
-//! Everything the child needs (C strings, pointer arrays, candidate paths
-//! and the error message) is built before fork. Between fork and exec the
-//! child only calls exec, write and exit; it never allocates.
+//! - pipe (20), open (12), close (13), dup (18) and dup2 (19) operate on the
+//!   calling process's descriptor table; fork copies it and exec closes
+//!   every descriptor above 2.
+//!
+//! Everything the child needs (C strings, pointer arrays, candidate paths,
+//! the descriptor moves and the error messages) is built before fork.
+//! Between fork and exec the child only calls dup2, exec, write and exit; it
+//! never allocates. Child-side errors go to stderr (fd 2).
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use vish::exec::{candidate_paths, LaunchOutcome, Launcher, NOT_FOUND_STATUS};
+use vish::exec::{candidate_paths, Errno, Fd, FdMove, Launcher, OpenMode, NOT_FOUND_STATUS};
 use vish::io::WriteStr;
 
 const SYS_EXIT: usize = 0;
@@ -28,8 +33,22 @@ const SYS_WRITE: usize = 1;
 const SYS_FORK: usize = 8;
 const SYS_EXEC: usize = 9;
 const SYS_WAITPID: usize = 10;
+const SYS_OPEN: usize = 12;
+const SYS_CLOSE: usize = 13;
+const SYS_DUP: usize = 18;
+const SYS_DUP2: usize = 19;
+const SYS_PIPE: usize = 20;
 
 const ENOENT: isize = 2;
+const EBADF: Errno = 9;
+const EAGAIN: isize = 11;
+
+// VIBIX open flags (SYSCALL.md, "open").
+const O_RDONLY: usize = 0;
+const O_WRONLY: usize = 1;
+const O_APPEND: usize = 0x0008;
+const O_CREAT: usize = 0x0200;
+const O_TRUNC: usize = 0x0400;
 /// Exit status for a program that exists but could not be started.
 const CANNOT_EXECUTE_STATUS: i32 = 126;
 
@@ -68,14 +87,27 @@ fn syscall3(number: usize, a: usize, b: usize, c: usize) -> isize {
     unsafe { vibix_syscall3(number, a, b, c) }
 }
 
-fn raw_write(bytes: &[u8]) {
+/// Write all of `bytes` to `fd`, retrying after the kernel blocked us.
+fn raw_write(fd: usize, bytes: &[u8]) {
     let mut written = 0;
     while written < bytes.len() {
-        let count = syscall3(SYS_WRITE, 1, bytes[written..].as_ptr() as usize, bytes.len() - written);
+        let count = syscall3(SYS_WRITE, fd, bytes[written..].as_ptr() as usize, bytes.len() - written);
+        if count == -EAGAIN {
+            continue;
+        }
         if count <= 0 {
             break;
         }
         written += count as usize;
+    }
+}
+
+/// Convert a raw syscall result into a descriptor or a positive errno.
+fn fd_result(raw: isize) -> Result<Fd, Errno> {
+    if raw < 0 {
+        Err((-raw) as Errno)
+    } else {
+        Ok(raw as Fd)
     }
 }
 
@@ -122,29 +154,44 @@ impl CVector {
 pub struct VibixLauncher;
 
 impl Launcher for VibixLauncher {
-    fn launch(&mut self, argv: &[String], env: &[String], writer: &mut dyn WriteStr) -> LaunchOutcome {
+    fn spawn(
+        &mut self,
+        argv: &[String],
+        env: &[String],
+        moves: &[FdMove],
+        writer: &mut dyn WriteStr,
+    ) -> Result<u64, i32> {
         let name = match argv.first() {
             Some(name) => name.as_str(),
-            None => return LaunchOutcome::Exited(0),
+            None => return Err(0),
         };
         let (c_argv, c_env) = match (CVector::new(argv), CVector::new(env)) {
             (Some(a), Some(e)) => (a, e),
             _ => {
                 writer.write_str("vish: argument contains a NUL byte\r\n");
-                return LaunchOutcome::Failed(CANNOT_EXECUTE_STATUS);
+                return Err(CANNOT_EXECUTE_STATUS);
             }
         };
         let paths: Vec<Vec<u8>> = candidate_paths(name, env).iter().map(|p| c_string(p)).collect();
         let not_found = format!("{}: command not found\r\n", name);
         let cannot_execute = format!("{}: cannot execute\r\n", name);
+        let cannot_redirect = format!("{}: cannot set up redirection\r\n", name);
 
         let pid = syscall3(SYS_FORK, 0, 0, 0);
         if pid < 0 {
             writer.write_str("vish: fork failed\r\n");
-            return LaunchOutcome::Failed(CANNOT_EXECUTE_STATUS);
+            return Err(CANNOT_EXECUTE_STATUS);
         }
         if pid == 0 {
             // Child: no allocation from here on.
+            for movement in moves {
+                if movement.source != movement.target
+                    && syscall3(SYS_DUP2, movement.source as usize, movement.target as usize, 0) < 0
+                {
+                    raw_write(2, cannot_redirect.as_bytes());
+                    child_exit(CANNOT_EXECUTE_STATUS);
+                }
+            }
             let mut all_missing = true;
             for path in &paths {
                 let result = syscall3(SYS_EXEC, path.as_ptr() as usize, c_argv.as_ptr(), c_env.as_ptr());
@@ -153,18 +200,21 @@ impl Launcher for VibixLauncher {
                 }
             }
             if all_missing {
-                raw_write(not_found.as_bytes());
+                raw_write(2, not_found.as_bytes());
                 child_exit(NOT_FOUND_STATUS);
             }
-            raw_write(cannot_execute.as_bytes());
+            raw_write(2, cannot_execute.as_bytes());
             child_exit(CANNOT_EXECUTE_STATUS);
         }
+        Ok(pid as u64)
+    }
 
+    fn wait(&mut self, pid: u64, writer: &mut dyn WriteStr) -> i32 {
         loop {
             let mut status: u64 = 0;
             let result = syscall3(SYS_WAITPID, pid as usize, &mut status as *mut u64 as usize, 0);
-            if result == pid {
-                return LaunchOutcome::Exited((status & 0xff) as i32);
+            if result == pid as isize {
+                return (status & 0xff) as i32;
             }
             if result == 0 {
                 // The child was still running; the kernel blocked us until it
@@ -172,7 +222,47 @@ impl Launcher for VibixLauncher {
                 continue;
             }
             writer.write_str("vish: lost track of child process\r\n");
-            return LaunchOutcome::Failed(CANNOT_EXECUTE_STATUS);
+            return CANNOT_EXECUTE_STATUS;
         }
+    }
+
+    fn pipe(&mut self) -> Result<(Fd, Fd), Errno> {
+        let mut ends = [0u32; 2];
+        let result = syscall3(SYS_PIPE, ends.as_mut_ptr() as usize, 0, 0);
+        if result < 0 {
+            return Err((-result) as Errno);
+        }
+        Ok((ends[0] as Fd, ends[1] as Fd))
+    }
+
+    fn open(&mut self, path: &str, mode: OpenMode) -> Result<Fd, Errno> {
+        if path.as_bytes().contains(&0) {
+            return Err(ENOENT as Errno);
+        }
+        let flags = match mode {
+            OpenMode::Read => O_RDONLY,
+            OpenMode::Truncate => O_WRONLY | O_CREAT | O_TRUNC,
+            OpenMode::Append => O_WRONLY | O_CREAT | O_APPEND,
+        };
+        let c_path = c_string(path);
+        fd_result(syscall3(SYS_OPEN, c_path.as_ptr() as usize, flags, 0o644))
+    }
+
+    fn close(&mut self, fd: Fd) {
+        syscall3(SYS_CLOSE, fd as usize, 0, 0);
+    }
+
+    fn dup(&mut self, fd: Fd) -> Result<Fd, Errno> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        fd_result(syscall3(SYS_DUP, fd as usize, 0, 0))
+    }
+
+    fn dup2(&mut self, source: Fd, target: Fd) -> Result<(), Errno> {
+        if source < 0 || target < 0 {
+            return Err(EBADF);
+        }
+        fd_result(syscall3(SYS_DUP2, source as usize, target as usize, 0)).map(|_| ())
     }
 }
