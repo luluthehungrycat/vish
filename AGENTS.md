@@ -17,7 +17,7 @@ on VIBIX. Key interfaces vish must conform to:
 - **Current syscalls**: `exit(0)`, `write(1, buf, len)`, `read(0, buf, len)`, `getpid()`, `brk(addr)`
 - **Binary formats**: Flat binary (`nasm -f bin`) and ELF64
 - **Memory layout**: Code at `0x2000000`, stack at `0x2002000` (4 KiB), heap at `0x2010000`
-- **Process model**: Currently single-process (PID 1). No `fork`/`exec` yet — designing vish must anticipate these.
+- **Process model**: Isolated processes with `fork(8)`, `exec(9, path, argv, envp)` and `waitpid(10)`. The Rust shell runs external commands through `src/vibix/process.rs`; VIBIT is PID 1 and starts vish with `PATH=/bin HOME=/`. Exit status 250/251 asks VIBIT to power off / reboot.
 - **Serial console**: stdout = COM1 @ 115200 8N1. stdin = PS/2 keyboard buffer (non-blocking read).
 
 Reference files to consult (read-only):
