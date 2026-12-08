@@ -38,6 +38,8 @@ const SYS_CLOSE: usize = 13;
 const SYS_DUP: usize = 18;
 const SYS_DUP2: usize = 19;
 const SYS_PIPE: usize = 20;
+const SYS_CHDIR: usize = 23;
+const SYS_GETCWD: usize = 27;
 
 const ENOENT: isize = 2;
 const EBADF: Errno = 9;
@@ -264,5 +266,23 @@ impl Launcher for VibixLauncher {
             return Err(EBADF);
         }
         fd_result(syscall3(SYS_DUP2, source as usize, target as usize, 0)).map(|_| ())
+    }
+
+    fn chdir(&mut self, path: &str) -> Result<String, Errno> {
+        if path.as_bytes().contains(&0) {
+            return Err(ENOENT as Errno);
+        }
+        let c_path = c_string(path);
+        let raw = syscall3(SYS_CHDIR, c_path.as_ptr() as usize, 0, 0);
+        if raw < 0 {
+            return Err((-raw) as Errno);
+        }
+        let mut buf = [0u8; 256];
+        let raw = syscall3(SYS_GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0);
+        if raw < 0 {
+            return Err((-raw) as Errno);
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(String::from_utf8_lossy(&buf[..len]).into_owned())
     }
 }

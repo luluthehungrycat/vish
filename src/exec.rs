@@ -110,6 +110,10 @@ pub trait Launcher {
 
     /// Make `target` refer to what `source` refers to.
     fn dup2(&mut self, source: Fd, target: Fd) -> Result<(), Errno>;
+
+    /// Change the shell's working directory and return the new absolute
+    /// directory as the kernel reports it.
+    fn chdir(&mut self, path: &str) -> Result<String, Errno>;
 }
 
 /// Text for the errno values the shell reports.
@@ -120,10 +124,14 @@ pub fn errno_text(errno: Errno) -> &'static str {
         9 => "Bad file descriptor",
         12 => "Out of memory",
         13 => "Permission denied",
+        17 => "File exists",
         20 => "Not a directory",
         21 => "Is a directory",
+        22 => "Invalid argument",
         23 => "Too many open files in system",
         24 => "Too many open files",
+        27 => "File too large",
+        28 => "No space left on device",
         30 => "Read-only file system",
         32 => "Broken pipe",
         36 => "File name too long",
@@ -173,7 +181,7 @@ pub fn execute_with(
         if !commands[0].redirects.is_empty() {
             return refuse(writer, "redirections need a process launcher; nothing was run");
         }
-        return run_builtin(&commands[0].argv, env, history, writer);
+        return run_builtin(None, &commands[0].argv, env, history, writer);
     };
 
     if commands.len() == 1 {
@@ -371,7 +379,7 @@ fn run_builtin_redirected(
     writer: &mut dyn WriteStr,
 ) -> ExecResult {
     if command.redirects.is_empty() {
-        return run_builtin(&command.argv, env, history, writer);
+        return run_builtin(Some(launcher), &command.argv, env, history, writer);
     }
     let mut moves = Vec::new();
     let opened = match open_redirects(launcher, command, &mut moves, writer) {
@@ -406,7 +414,7 @@ fn run_builtin_redirected(
         }
     }
     let result = if applied {
-        run_builtin(&command.argv, env, history, writer)
+        run_builtin(Some(&mut *launcher), &command.argv, env, history, writer)
     } else {
         status(REDIRECT_FAILED_STATUS)
     };
@@ -427,6 +435,7 @@ fn restore(launcher: &mut dyn Launcher, saved: &[(Fd, Fd)]) {
 
 /// Run a builtin in the shell process.
 fn run_builtin(
+    launcher: Option<&mut dyn Launcher>,
     argv: &[String],
     env: &mut Vec<String>,
     history: &History,
@@ -438,6 +447,9 @@ fn run_builtin(
     if name == "history" {
         return status(builtins::history_builtin::show_history(history, writer));
     }
+    if let (Some(launcher), "cd") = (launcher, name.as_str()) {
+        return status(cd_with_launcher(launcher, &argv[1..], env, writer));
+    }
     match builtins::dispatch(name, &argv[1..], env, writer) {
         BuiltinResult::Handled(code) => status(code),
         BuiltinResult::Exit(code) => ExecResult { exit_code: code, should_exit: true },
@@ -445,6 +457,39 @@ fn run_builtin(
             writer.write_str(name);
             writer.write_str(": command not found\r\n");
             status(NOT_FOUND_STATUS)
+        }
+    }
+}
+
+/// `cd DIR` through the process launcher: the kernel owns the working
+/// directory, so relative paths in later commands and redirections follow it.
+/// `PWD` is set to the directory the kernel reports.
+fn cd_with_launcher(
+    launcher: &mut dyn Launcher,
+    args: &[String],
+    env: &mut Vec<String>,
+    writer: &mut dyn WriteStr,
+) -> i32 {
+    let Some(target) = args.first() else {
+        writer.write_str("cd: no directory argument\r\n");
+        return 1;
+    };
+    match launcher.chdir(target) {
+        Ok(cwd) => {
+            let entry = alloc::format!("PWD={cwd}");
+            match env.iter_mut().find(|e| e.starts_with("PWD=")) {
+                Some(existing) => *existing = entry,
+                None => env.push(entry),
+            }
+            0
+        }
+        Err(errno) => {
+            writer.write_str("cd: ");
+            writer.write_str(target);
+            writer.write_str(": ");
+            writer.write_str(errno_text(errno));
+            writer.write_str("\r\n");
+            1
         }
     }
 }
@@ -652,6 +697,40 @@ mod tests {
             self.calls.push(Call::Dup2(source, target));
             Ok(())
         }
+
+        fn chdir(&mut self, path: &str) -> Result<String, Errno> {
+            if self.missing.contains(&path) {
+                return Err(2);
+            }
+            Ok(if path.starts_with('/') { path.into() } else { alloc::format!("/{path}") })
+        }
+    }
+
+    #[test]
+    fn cd_goes_through_the_launcher_and_sets_pwd() {
+        let mut os = FakeOs::new();
+        let mut env: Vec<String> = vec!["PWD=/".into()];
+        let (result, out) = run_os("cd /tmp", &mut env, &mut os);
+        assert_eq!((result.exit_code, out.as_str()), (0, ""));
+        assert!(env.contains(&"PWD=/tmp".to_string()));
+    }
+
+    #[test]
+    fn cd_reports_the_kernel_error_and_keeps_pwd() {
+        let mut os = FakeOs::new();
+        os.missing.push("/nope");
+        let mut env: Vec<String> = vec!["PWD=/".into()];
+        let (result, out) = run_os("cd /nope", &mut env, &mut os);
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(out, "cd: /nope: No such file or directory\r\n");
+        assert!(env.contains(&"PWD=/".to_string()));
+    }
+
+    #[test]
+    fn errno_text_covers_writable_file_system_errors() {
+        assert_eq!(errno_text(28), "No space left on device");
+        assert_eq!(errno_text(27), "File too large");
+        assert_eq!(errno_text(17), "File exists");
     }
 
     fn run_os(line: &str, env: &mut Vec<String>, os: &mut FakeOs) -> (ExecResult, String) {
