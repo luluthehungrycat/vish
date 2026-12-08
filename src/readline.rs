@@ -42,6 +42,9 @@ impl History {
 
     /// Add a new command to history. Deduplicates against last entry.
     pub fn add(&mut self, entry: String) {
+        // A committed line always ends browsing, even when it is not stored
+        // (empty or a repeat of the newest entry).
+        self.reset_browse();
         if entry.is_empty() {
             return;
         }
@@ -131,6 +134,8 @@ pub fn read_line<R: ReadChar, W: WriteStr>(
     history: &mut History,
 ) -> Result<String, ()> {
     let mut buf = String::with_capacity(128);
+    // Every line starts at the bottom of the history.
+    history.reset_browse();
 
     loop {
         match reader.read_char() {
@@ -308,6 +313,18 @@ mod tests {
         assert_eq!(h.entries().len(), 2);
         assert_eq!(h.entries()[0], "b");
         assert_eq!(h.entries()[1], "c");
+    }
+
+    #[test]
+    fn recalling_and_rerunning_a_line_restarts_browsing_at_the_newest_entry() {
+        let mut h = History::new(8);
+        h.add("older".into());
+        h.add("newest".into());
+        assert_eq!(h.navigate_up(""), Some("newest".into()));
+        // The recalled line is run again: a duplicate, so not stored.
+        h.add("newest".into());
+        assert_eq!(h.navigate_up(""), Some("newest".into()));
+        assert_eq!(h.navigate_down(), None);
     }
 
     #[test]

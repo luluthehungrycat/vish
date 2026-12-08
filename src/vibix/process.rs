@@ -39,6 +39,9 @@ const SYS_DUP: usize = 18;
 const SYS_DUP2: usize = 19;
 const SYS_PIPE: usize = 20;
 const SYS_CHDIR: usize = 23;
+const SYS_ISATTY: usize = 24;
+const SYS_TCGETATTR: usize = 25;
+const SYS_TCSETATTR: usize = 26;
 const SYS_GETCWD: usize = 27;
 
 const ENOENT: isize = 2;
@@ -83,6 +86,57 @@ core::arch::global_asm!(
 
 extern "C" {
     fn vibix_syscall3(number: usize, a: usize, b: usize, c: usize) -> isize;
+}
+
+/// c_lflag bits the VIBIX tty honours (SYSCALL.md, tcsetattr).
+const ISIG: u32 = 0x0001;
+const ICANON: u32 = 0x0002;
+const ECHO: u32 = 0x0008;
+/// Offset of c_lflag in the 60-byte termios structure.
+const LFLAG_OFFSET: usize = 12;
+
+/// The shell's terminal on fd 0.
+///
+/// While a line is being typed the shell edits it itself (history, arrow
+/// keys), so the tty is raw: no line buffering and no kernel echo. Ctrl-C
+/// still raises SIGINT. Before a command runs the tty is put back into
+/// cooked mode so programs read whole, echoed lines — whatever mode the shell
+/// inherited, including a raw mode left behind by a crashed program.
+pub struct Terminal {
+    termios: [u8; 60],
+}
+
+impl Terminal {
+    /// `None` when fd 0 is not a terminal (input from a pipe or file).
+    pub fn open() -> Option<Self> {
+        if syscall3(SYS_ISATTY, 0, 0, 0) != 1 {
+            return None;
+        }
+        let mut termios = [0u8; 60];
+        if syscall3(SYS_TCGETATTR, 0, termios.as_mut_ptr() as usize, 0) < 0 {
+            return None;
+        }
+        Some(Terminal { termios })
+    }
+
+    fn set_lflag(&mut self, update: impl Fn(u32) -> u32) {
+        let range = LFLAG_OFFSET..LFLAG_OFFSET + 4;
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&self.termios[range.clone()]);
+        let lflag = update(u32::from_ne_bytes(bytes));
+        self.termios[range].copy_from_slice(&lflag.to_ne_bytes());
+        syscall3(SYS_TCSETATTR, 0, self.termios.as_ptr() as usize, 0);
+    }
+
+    /// Raw input for the shell's own line editor.
+    pub fn raw(&mut self) {
+        self.set_lflag(|lflag| (lflag & !(ICANON | ECHO)) | ISIG);
+    }
+
+    /// Cooked input for the programs the shell starts.
+    pub fn cooked(&mut self) {
+        self.set_lflag(|lflag| lflag | ICANON | ECHO | ISIG);
+    }
 }
 
 fn syscall3(number: usize, a: usize, b: usize, c: usize) -> isize {
