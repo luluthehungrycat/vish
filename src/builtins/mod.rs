@@ -91,12 +91,11 @@ fn request_init_action(
 /// control the shell process.
 ///
 /// When the platform can start programs, every other name is looked up as an
-/// external program, including `echo`, `true`, `false` and `printenv`. `cat` is
-/// kept in-process until GVIBU ships a VIBIX `cat`.
+/// external program, including `echo`, `cat`, `true`, `false` and `printenv`.
 pub fn is_shell_builtin(name: &str) -> bool {
     matches!(
         name,
-        "cd" | "exit" | "export" | "help" | "history" | "clear" | "cat" | "poweroff" | "reboot"
+        "cd" | "exit" | "export" | "help" | "history" | "clear" | "poweroff" | "reboot"
     )
 }
 

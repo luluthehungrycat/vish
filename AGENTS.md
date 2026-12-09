@@ -18,7 +18,10 @@ on VIBIX. Key interfaces vish must conform to:
 - **Binary formats**: Flat binary (`nasm -f bin`) and ELF64
 - **Memory layout**: Code at `0x2000000`, stack at `0x2002000` (4 KiB), heap at `0x2010000`
 - **Process model**: Isolated processes with `fork(8)`, `exec(9, path, argv, envp)` and `waitpid(10)`. The Rust shell runs external commands through `src/vibix/process.rs`; VIBIT is PID 1 and starts vish with `PATH=/bin HOME=/`. Exit status 250/251 asks VIBIT to power off / reboot.
-- **Serial console**: stdout = COM1 @ 115200 8N1. stdin = PS/2 keyboard buffer (non-blocking read).
+- **Serial console**: stdout = COM1 @ 115200 8N1. stdin = canonical tty (kernel echoes and edits lines;
+  vish reads cooked lines). A read or write that blocks returns `-EAGAIN` (-11): retry it. `read` returns 0
+  only at end of file (Ctrl-D, closed pipe). Pipelines and redirections use `pipe`/`open`/`dup`/`dup2`/`close`
+  (`src/vibix/process.rs`); the planning logic is platform-neutral in `src/exec.rs`.
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification

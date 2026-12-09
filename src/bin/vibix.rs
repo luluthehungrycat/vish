@@ -73,9 +73,16 @@ extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *co
 
     loop {
         writer.write_str(readline::PROMPT);
-        let line = match readline::read_line(&mut reader, &mut writer, &mut history) {
+        // The VIBIX TTY is canonical: it echoes and edits the line itself,
+        // so the shell reads cooked lines and does not echo a second time.
+        let line = match readline::read_cooked_line(&mut reader) {
             Ok(line) => line,
-            Err(()) => runtime::syscall_exit(0),
+            Err(()) => {
+                // Ctrl-D on an empty line: leave like other shells; VIBIT
+                // starts a new shell.
+                writer.write_str("\r\n");
+                runtime::syscall_exit(0)
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }

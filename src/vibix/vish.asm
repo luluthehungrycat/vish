@@ -167,9 +167,10 @@ read_line:
     call sys_read
     cmp rax, 1
     je .got_char
+    cmp rax, -11                            ; -EAGAIN: kernel blocked us until
+    je .read_char                           ; input arrived, retry
     test rax, rax
-    js .check_eof                           ; rax < 0: error, treat as EOF
-    jmp .read_char                          ; rax = 0: no data yet, retry
+    jle .check_eof                          ; 0 = end of file, < 0 = error
 
 .got_char:
     movzx r15, byte [rel char_buf]         ; r15 = input char
@@ -1074,9 +1075,10 @@ builtin_cat:
     lea rdi, [rel read_buffer]
     mov rsi, READ_CHUNK
     call sys_read
-    cmp rax, 0
-    je .cat_done
-    je .cat_stdin_done
+    cmp rax, -11                            ; -EAGAIN: blocked, retry
+    je .cat_stdin_loop
+    test rax, rax
+    jle .cat_stdin_done                     ; 0 = end of file, < 0 = error
 
     lea rsi, [rel read_buffer]
     mov rdx, rax

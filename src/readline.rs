@@ -236,6 +236,32 @@ pub fn read_line<R: ReadChar, W: WriteStr>(
     }
 }
 
+/// Read one line from a terminal that already edits and echoes input.
+///
+/// A canonical-mode TTY (the VIBIX default) echoes keystrokes, handles
+/// backspace and Ctrl-C itself and delivers only complete lines, so the
+/// shell must not echo again. Returns the line without its newline, or
+/// `Err(())` at end of file (Ctrl-D on an empty line) with nothing pending.
+pub fn read_cooked_line<R: ReadChar>(reader: &mut R) -> Result<String, ()> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(128);
+    loop {
+        match reader.read_char() {
+            None if bytes.is_empty() => return Err(()),
+            None | Some(b'\n') | Some(b'\r') => {
+                return Ok(match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                });
+            }
+            Some(byte) => {
+                if bytes.len() < LINE_MAX {
+                    bytes.push(byte);
+                }
+            }
+        }
+    }
+}
+
 /// Replace the current displayed line with new content.
 fn replace_line(writer: &mut impl WriteStr, new: &str, old: &str) {
     let old_len = old.len();
@@ -299,6 +325,28 @@ mod tests {
         assert_eq!(h.navigate_down().as_deref(), Some("echo b"));
         assert_eq!(h.navigate_down().as_deref(), Some("echo c"));
         assert_eq!(h.navigate_down(), None); // back to current
+    }
+
+    struct Script(Vec<u8>);
+    impl ReadChar for Script {
+        fn read_char(&mut self) -> Option<u8> {
+            if self.0.is_empty() { None } else { Some(self.0.remove(0)) }
+        }
+    }
+
+    #[test]
+    fn cooked_line_reader_returns_lines_without_echo_or_newline() {
+        let mut r = Script(b"echo hi | wc\nexit\n".to_vec());
+        assert_eq!(read_cooked_line(&mut r).as_deref(), Ok("echo hi | wc"));
+        assert_eq!(read_cooked_line(&mut r).as_deref(), Ok("exit"));
+        assert_eq!(read_cooked_line(&mut r), Err(()), "end of file after the last line");
+    }
+
+    #[test]
+    fn cooked_line_reader_keeps_partial_line_at_eof() {
+        let mut r = Script(b"partial".to_vec());
+        assert_eq!(read_cooked_line(&mut r).as_deref(), Ok("partial"));
+        assert_eq!(read_cooked_line(&mut r), Err(()));
     }
 
     #[test]
