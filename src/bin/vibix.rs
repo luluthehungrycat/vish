@@ -67,22 +67,31 @@ extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *co
     let mut reader = runtime::VibixReader;
     let mut writer = runtime::VibixWriter;
     writer.write_str("vish -- VIBIX SHell\r\n\r\n");
-    let mut history = History::new(4);
+    let mut history = History::new(32);
     let mut env: Vec<String> = unsafe { read_envp(envp) };
     let mut launcher = process::VibixLauncher;
+    let mut terminal = process::Terminal::open();
 
     loop {
         writer.write_str(readline::PROMPT);
-        // The VIBIX TTY is canonical: it echoes and edits the line itself,
-        // so the shell reads cooked lines and does not echo a second time.
-        let line = match readline::read_cooked_line(&mut reader) {
-            Ok(line) => line,
-            Err(()) => {
-                // Ctrl-D on an empty line: leave like other shells; VIBIT
-                // starts a new shell.
-                writer.write_str("\r\n");
-                runtime::syscall_exit(0)
+        let line = match terminal.as_mut() {
+            // On a terminal the shell edits the line itself in raw mode
+            // (echo, backspace, Up/Down history) and hands programs a cooked
+            // tty again before running them.
+            Some(terminal) => {
+                terminal.raw();
+                let line = readline::read_line(&mut reader, &mut writer, &mut history);
+                terminal.cooked();
+                line
             }
+            // Input from a pipe or file: plain lines, no echo.
+            None => readline::read_cooked_line(&mut reader).map_err(|()| writer.write_str("\r\n")),
+        };
+        let line = match line {
+            Ok(line) => line,
+            // Ctrl-D on an empty line: leave like other shells; VIBIT starts
+            // a new shell.
+            Err(()) => runtime::syscall_exit(0),
         };
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }

@@ -25,6 +25,9 @@ on VIBIX. Key interfaces vish must conform to:
 - **Files and working directory**: `/tmp` is writable (tmpfs); everything else is read-only. With a
   launcher, `cd` goes through `Launcher::chdir` (kernel `chdir` 23 + `getcwd` 27, sets `PWD`); relative
   paths in redirections and in child commands follow the kernel's working directory.
+- **Terminal modes**: on a tty, `process::Terminal` puts fd 0 in raw mode (no ICANON/ECHO, ISIG kept)
+  while `readline::read_line` edits the line (echo, backspace, Up/Down history), and back to cooked mode
+  before running the command. Input that is not a tty is read with `read_cooked_line`.
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification
