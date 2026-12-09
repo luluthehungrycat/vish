@@ -43,6 +43,12 @@ const SYS_ISATTY: usize = 24;
 const SYS_TCGETATTR: usize = 25;
 const SYS_TCSETATTR: usize = 26;
 const SYS_GETCWD: usize = 27;
+const SYS_GETPID: usize = 3;
+const SYS_IOCTL: usize = 34;
+const SYS_SETPGID: usize = 36;
+/// ioctl request: make the group in the 4-byte argument the terminal's
+/// foreground group, which receives Ctrl-C (SIGINT).
+const TIOCSPGRP: usize = 0x5410;
 
 const ENOENT: isize = 2;
 const EBADF: Errno = 9;
@@ -206,10 +212,44 @@ impl CVector {
     }
 }
 
+/// Make `pgid` the terminal's foreground group. Errors are ignored: fd 0 may
+/// not be a terminal, and a group whose members all exited is refused.
+fn set_foreground(pgid: u64) {
+    let raw = (pgid as u32).to_ne_bytes();
+    syscall3(SYS_IOCTL, 0, TIOCSPGRP, raw.as_ptr() as usize);
+}
+
 /// Starts programs with fork + exec and waits for exactly that child.
-pub struct VibixLauncher;
+///
+/// Every pipeline is one job: its stages share a process group whose id is
+/// the first stage's PID, and that group is the terminal's foreground group
+/// while the job runs, so Ctrl-C interrupts every stage. The shell has a
+/// group of its own and takes the foreground back when the job is reaped.
+pub struct VibixLauncher {
+    shell_pgid: u64,
+    job_pgid: u64,
+}
+
+impl VibixLauncher {
+    /// Put the shell in its own process group and in the foreground.
+    pub fn new() -> Self {
+        syscall3(SYS_SETPGID, 0, 0, 0);
+        let shell_pgid = syscall3(SYS_GETPID, 0, 0, 0) as u64;
+        set_foreground(shell_pgid);
+        VibixLauncher { shell_pgid, job_pgid: 0 }
+    }
+}
 
 impl Launcher for VibixLauncher {
+    fn begin_job(&mut self) {
+        self.job_pgid = 0;
+    }
+
+    fn end_job(&mut self) {
+        set_foreground(self.shell_pgid);
+        self.job_pgid = 0;
+    }
+
     fn spawn(
         &mut self,
         argv: &[String],
@@ -239,7 +279,14 @@ impl Launcher for VibixLauncher {
             return Err(CANNOT_EXECUTE_STATUS);
         }
         if pid == 0 {
-            // Child: no allocation from here on.
+            // Child: no allocation from here on. Join the job's group (the
+            // first stage starts it) before anything else, and take the
+            // foreground ourselves so a Ctrl-C right after fork already
+            // reaches the job, not the shell. The parent does the same.
+            syscall3(SYS_SETPGID, 0, self.job_pgid as usize, 0);
+            if self.job_pgid == 0 {
+                set_foreground(syscall3(SYS_GETPID, 0, 0, 0) as u64);
+            }
             for movement in moves {
                 if movement.source != movement.target
                     && syscall3(SYS_DUP2, movement.source as usize, movement.target as usize, 0) < 0
@@ -262,7 +309,15 @@ impl Launcher for VibixLauncher {
             raw_write(2, cannot_execute.as_bytes());
             child_exit(CANNOT_EXECUTE_STATUS);
         }
-        Ok(pid as u64)
+        let pid = pid as u64;
+        if self.job_pgid == 0 {
+            self.job_pgid = pid;
+            syscall3(SYS_SETPGID, pid as usize, pid as usize, 0);
+            set_foreground(pid);
+        } else {
+            syscall3(SYS_SETPGID, pid as usize, self.job_pgid as usize, 0);
+        }
+        Ok(pid)
     }
 
     fn wait(&mut self, pid: u64, writer: &mut dyn WriteStr) -> i32 {

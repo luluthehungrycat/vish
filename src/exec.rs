@@ -96,6 +96,12 @@ pub trait Launcher {
     /// exit status.
     fn wait(&mut self, pid: u64, writer: &mut dyn WriteStr) -> i32;
 
+    /// A pipeline (job) is about to start its stages.
+    fn begin_job(&mut self) {}
+
+    /// Every stage of the current job has been reaped (or never started).
+    fn end_job(&mut self) {}
+
     /// Create a pipe: `(read end, write end)`.
     fn pipe(&mut self) -> Result<(Fd, Fd), Errno>;
 
@@ -298,6 +304,19 @@ fn open_redirects(
 
 /// Run every stage, connected by pipes, and return the last stage's status.
 fn run_pipeline(
+    launcher: &mut dyn Launcher,
+    commands: &[SimpleCommand],
+    env: &[String],
+    writer: &mut dyn WriteStr,
+) -> i32 {
+    launcher.begin_job();
+    let code = run_stages(launcher, commands, env, writer);
+    launcher.end_job();
+    code
+}
+
+/// Start the stages of one pipeline and reap them.
+fn run_stages(
     launcher: &mut dyn Launcher,
     commands: &[SimpleCommand],
     env: &[String],
@@ -587,6 +606,8 @@ mod tests {
         missing: Vec<&'static str>,
         statuses: Vec<(&'static str, i32)>,
         envs: Vec<Vec<String>>,
+        /// ('b' | 'e', number of calls so far) for each begin_job/end_job.
+        jobs: Vec<(char, usize)>,
     }
 
     impl FakeOs {
@@ -600,6 +621,7 @@ mod tests {
                 missing: Vec::new(),
                 statuses: Vec::new(),
                 envs: Vec::new(),
+                jobs: Vec::new(),
             }
         }
 
@@ -654,6 +676,14 @@ mod tests {
             self.envs.push(env.to_vec());
             self.calls.push(Call::Spawn(argv.to_vec(), moves.to_vec(), pid));
             Ok(pid)
+        }
+
+        fn begin_job(&mut self) {
+            self.jobs.push(('b', self.calls.len()));
+        }
+
+        fn end_job(&mut self) {
+            self.jobs.push(('e', self.calls.len()));
         }
 
         fn wait(&mut self, pid: u64, _w: &mut dyn WriteStr) -> i32 {
@@ -770,6 +800,21 @@ mod tests {
         assert_eq!(result.exit_code, 3);
         assert!(os.calls.is_empty());
         assert_eq!(env, vec!["GREETING=hello  world"]);
+    }
+
+    #[test]
+    fn each_pipeline_is_one_job_around_all_its_spawns_and_waits() {
+        // The VIBIX launcher puts a job's stages in one process group and
+        // hands it the terminal; the job must open before the first pipe or
+        // spawn and close only after the last wait.
+        let mut env = Vec::new();
+        let mut os = FakeOs::new();
+        run_os("echo a | wc", &mut env, &mut os);
+        let total = os.calls.len();
+        assert_eq!(os.jobs, vec![('b', 0), ('e', total)]);
+        assert!(matches!(os.calls.last(), Some(Call::Wait(_))));
+        run_os("true", &mut env, &mut os);
+        assert_eq!(os.jobs.len(), 4, "a single command is a job too");
     }
 
     #[test]

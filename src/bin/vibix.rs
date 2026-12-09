@@ -69,7 +69,7 @@ extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *co
     writer.write_str("vish -- VIBIX SHell\r\n\r\n");
     let mut history = History::new(32);
     let mut env: Vec<String> = unsafe { read_envp(envp) };
-    let mut launcher = process::VibixLauncher;
+    let mut launcher = process::VibixLauncher::new();
     let mut terminal = process::Terminal::open();
 
     loop {

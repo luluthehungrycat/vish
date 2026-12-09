@@ -30,6 +30,13 @@ on VIBIX. Key interfaces vish must conform to:
   before running the command. Input that is not a tty is read with `read_cooked_line`.
   Switch to raw BEFORE printing the prompt: a line typed the moment the prompt appears would otherwise be
   echoed by the cooked tty and again by `read_line` (seen as a double echo in the VIBIX acceptance run).
+- **Jobs and Ctrl-C**: `VibixLauncher::new` puts the shell in its own process group (setpgid 36) and
+  makes it the terminal's foreground group (ioctl TIOCSPGRP 0x5410). Each pipeline is one job
+  (`Launcher::begin_job`/`end_job` around `run_stages`): every stage joins the first stage's group, child
+  and parent both call setpgid and the first child also takes the foreground (no window after fork in
+  which Ctrl-C reaches the shell), and the shell takes the foreground back once all stages are reaped.
+  Ctrl-C therefore kills every stage (status 130) and leaves the shell running. No job control
+  (`&`, `fg`, `bg`, Ctrl-Z): see the VIBIX ROADMAP for why it is deferred.
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification
