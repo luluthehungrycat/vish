@@ -73,19 +73,24 @@ extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *co
     let mut terminal = process::Terminal::open();
 
     loop {
-        writer.write_str(readline::PROMPT);
         let line = match terminal.as_mut() {
             // On a terminal the shell edits the line itself in raw mode
             // (echo, backspace, Up/Down history) and hands programs a cooked
-            // tty again before running them.
+            // tty again before running them. Raw mode goes on BEFORE the
+            // prompt: a line typed as soon as the prompt shows would
+            // otherwise be echoed by the cooked tty and again by read_line.
             Some(terminal) => {
                 terminal.raw();
+                writer.write_str(readline::PROMPT);
                 let line = readline::read_line(&mut reader, &mut writer, &mut history);
                 terminal.cooked();
                 line
             }
             // Input from a pipe or file: plain lines, no echo.
-            None => readline::read_cooked_line(&mut reader).map_err(|()| writer.write_str("\r\n")),
+            None => {
+                writer.write_str(readline::PROMPT);
+                readline::read_cooked_line(&mut reader).map_err(|()| writer.write_str("\r\n"))
+            }
         };
         let line = match line {
             Ok(line) => line,
