@@ -22,6 +22,9 @@ on VIBIX. Key interfaces vish must conform to:
   vish reads cooked lines). A read or write that blocks returns `-EAGAIN` (-11): retry it. `read` returns 0
   only at end of file (Ctrl-D, closed pipe). Pipelines and redirections use `pipe`/`open`/`dup`/`dup2`/`close`
   (`src/vibix/process.rs`); the planning logic is platform-neutral in `src/exec.rs`.
+- **Files and working directory**: `/tmp` is writable (tmpfs); everything else is read-only. With a
+  launcher, `cd` goes through `Launcher::chdir` (kernel `chdir` 23 + `getcwd` 27, sets `PWD`); relative
+  paths in redirections and in child commands follow the kernel's working directory.
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification
