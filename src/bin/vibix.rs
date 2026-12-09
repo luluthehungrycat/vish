@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "../vibix/allocator.rs"]
 mod allocator;
+#[path = "../vibix/process.rs"]
+mod process;
 #[path = "../vibix/runtime.rs"]
 mod runtime;
 
@@ -22,18 +24,52 @@ core::arch::global_asm!(
     ".section .text._start,\"ax\"",
     ".global _start",
     "_start:",
+    // VIBIX exec passes argc in rdi, argv in rsi and envp in rdx (and the
+    // same values on the stack). Keep the registers for vibix_main.
     "and rsp, -16",
     "call vibix_main",
     "ud2",
 );
 
+/// Copy the NULL-terminated `envp` array handed over by exec.
+///
+/// # Safety
+/// `envp` must be null or point to a NULL-terminated array of pointers to
+/// NUL-terminated strings, as the VIBIX exec ABI guarantees.
+unsafe fn read_envp(envp: *const *const u8) -> Vec<String> {
+    let mut env = Vec::new();
+    if envp.is_null() {
+        return env;
+    }
+    let mut index = 0;
+    loop {
+        let entry = *envp.add(index);
+        if entry.is_null() {
+            break;
+        }
+        let mut len = 0;
+        while *entry.add(len) != 0 {
+            len += 1;
+        }
+        let bytes = core::slice::from_raw_parts(entry, len);
+        if let Ok(text) = core::str::from_utf8(bytes) {
+            if text.contains('=') {
+                env.push(String::from(text));
+            }
+        }
+        index += 1;
+    }
+    env
+}
+
 #[no_mangle]
-extern "C" fn vibix_main() -> ! {
+extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *const u8) -> ! {
     let mut reader = runtime::VibixReader;
     let mut writer = runtime::VibixWriter;
     writer.write_str("vish -- VIBIX SHell\r\n\r\n");
     let mut history = History::new(4);
-    let mut env: Vec<String> = Vec::new();
+    let mut env: Vec<String> = unsafe { read_envp(envp) };
+    let mut launcher = process::VibixLauncher;
 
     loop {
         writer.write_str(readline::PROMPT);
@@ -53,7 +89,7 @@ extern "C" fn vibix_main() -> ! {
                 continue;
             }
         };
-        let result = exec::execute(&pipeline, &mut env, &history, &mut writer);
+        let result = exec::execute_with(&pipeline, &mut env, &history, &mut writer, Some(&mut launcher));
         if result.should_exit { runtime::syscall_exit(result.exit_code); }
     }
 }
