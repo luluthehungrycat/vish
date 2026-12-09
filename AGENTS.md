@@ -28,6 +28,8 @@ on VIBIX. Key interfaces vish must conform to:
 - **Terminal modes**: on a tty, `process::Terminal` puts fd 0 in raw mode (no ICANON/ECHO, ISIG kept)
   while `readline::read_line` edits the line (echo, backspace, Up/Down history), and back to cooked mode
   before running the command. Input that is not a tty is read with `read_cooked_line`.
+  Switch to raw BEFORE printing the prompt: a line typed the moment the prompt appears would otherwise be
+  echoed by the cooked tty and again by `read_line` (seen as a double echo in the VIBIX acceptance run).
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification
