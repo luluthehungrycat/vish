@@ -37,6 +37,10 @@ on VIBIX. Key interfaces vish must conform to:
   which Ctrl-C reaches the shell), and the shell takes the foreground back once all stages are reaped.
   Ctrl-C therefore kills every stage (status 130) and leaves the shell running. No job control
   (`&`, `fg`, `bg`, Ctrl-Z): see the VIBIX ROADMAP for why it is deferred.
+- **Parameters**: `parse_line_with` expands `$NAME`, `${NAME}` and `$?` (via `exec::parameter`) outside
+  single quotes while it tokenizes, so a value is never split or re-parsed. A word made only of
+  expansions that expand to nothing is dropped; `""` keeps an empty argument. No `$(...)`, `$1`,
+  `${X:-y}` or globbing: `${` forms other than a name are a "bad substitution" parse error (status 2).
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification
@@ -82,8 +86,7 @@ You may freely **read** files in sibling repos to understand:
 ```
 src/
 ├── core/           # Platform-independent shell core (Rust)
-│   ├── parse.rs    # Command line parsing (quotes, escapes, pipes, redirections)
-│   ├── expand.rs   # Variable expansion ($VAR, $(), etc.)
+│   ├── parse.rs    # Command line parsing (quotes, escapes, $NAME/${NAME}/$? expansion, pipes, redirections)
 │   ├── job.rs      # Job control (foreground, background, process groups)
 │   ├── builtins/   # Built-in commands (cd, export, echo, etc.)
 │   ├── readline.rs # Line editing with history

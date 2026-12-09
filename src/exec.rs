@@ -513,6 +513,17 @@ fn cd_with_launcher(
     }
 }
 
+/// Value of shell parameter `name` for `$NAME` expansion: `?` is the last
+/// exit status, anything else an environment variable (None when unset).
+pub fn parameter(env: &[String], last_status: i32, name: &str) -> Option<String> {
+    if name == "?" {
+        return Some(alloc::format!("{}", last_status));
+    }
+    env.iter()
+        .find_map(|entry| entry.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+        .map(String::from)
+}
+
 /// Search path used when the environment has no `PATH`.
 pub const DEFAULT_PATH: &str = "/bin";
 
@@ -543,6 +554,15 @@ pub fn candidate_paths(name: &str, env: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameters_come_from_env_and_last_status() {
+        let env = alloc::vec![String::from("HOME=/root"), String::from("HOMEX=no")];
+        assert_eq!(parameter(&env, 127, "?").as_deref(), Some("127"));
+        assert_eq!(parameter(&env, 0, "HOME").as_deref(), Some("/root"));
+        assert_eq!(parameter(&env, 0, "HOM"), None);
+        assert_eq!(parameter(&env, 0, "NOPE"), None);
+    }
     use crate::io::StringWriter;
     use crate::parse::parse_line;
     use alloc::vec;
