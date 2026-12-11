@@ -401,11 +401,16 @@ impl Launcher for VibixLauncher {
             while syscall3(SYS_READ, read_end, byte.as_mut_ptr() as usize, 1) == -EAGAIN {}
             syscall3(SYS_CLOSE, read_end, 0, 0);
         }
-        if self.job_pgid == 0 {
+        // A first stage that died before its setpgid (a Ctrl-C while it was
+        // still in the shell's group) never made the group: leave the job
+        // without one, so the next stage starts it and gets the terminal.
+        // getpgid also fails once the child has exited; then too the next
+        // stage starts a fresh, live group.
+        if self.job_pgid == 0 && syscall3(SYS_GETPGID, pid as usize, 0, 0) == pid as isize {
             self.job_pgid = pid;
             set_foreground(pid);
         }
-        // The job owns the terminal now; a SIGINT that reached the shell in
+        // The job owns the terminal now (or no stage is left in it); a SIGINT that reached the shell in
         // the window was dropped at the last syscall return.
         set_sigint(SIG_DFL);
         Ok(pid)

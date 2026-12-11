@@ -37,7 +37,9 @@ on VIBIX. Key interfaces vish must conform to:
   and it does not lead it; leaving would strand `yes` behind a dead foreground group). A terminal shell
   that leads a pipeline (`vish > /dev/ttyS0 | yes`) looks like one started alone and does make groups:
   Ctrl-C reaches only its own jobs, and `yes` runs on until the nested shell exits, after which Ctrl-C
-  ends it. If the readiness pipe (below) cannot be created, the job is not started (status 126). Each pipeline is one job
+  ends it. If the readiness pipe (below) cannot be created, the job is not started (status 126). If the
+  first stage dies before it makes the group (EOF without `getpgid(pid) == pid`), the job has no group
+  yet and the next stage starts it and gets the terminal. Each pipeline is one job
   (`Launcher::begin_job`/`end_job` around `run_stages`): every stage joins the first stage's group. SIGINT is
   ignored in the shell from fork until its handoff, so a Ctrl-C in that window is dropped rather than
   killing the shell. The child inherits that, so it restores the default and joins the group before
