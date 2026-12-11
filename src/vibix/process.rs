@@ -249,7 +249,11 @@ fn set_sigint(handler: u64) {
 /// group of its own and takes the foreground back when the job is reaped.
 ///
 /// Only a shell whose stdin is the terminal does this, and only if it is not
-/// a later member of another shell's foreground job. A shell reading a pipe
+/// a later member of another shell's foreground job. A terminal shell that
+/// leads a pipeline (`vish > /dev/ttyS0 | yes`) cannot tell that from being
+/// started alone, so it does make groups for its own jobs: Ctrl-C at its
+/// prompt reaches only those, and the later stages run until it exits,
+/// when its group is the foreground again and Ctrl-C ends them. A shell reading a pipe
 /// or file (`... | vish`), or a terminal shell in such a job
 /// (`yes | vish < /dev/ttyS0`), stays in the group it inherited, and so do
 /// its children, so a Ctrl-C aimed at the outer job reaches all of them and
@@ -327,13 +331,17 @@ impl Launcher for VibixLauncher {
         // foreground group before its default is back. A pipe orders that:
         // the child restores SIGINT, joins the group and closes its end;
         // only then (end of file) does the shell hand over the terminal.
+        // Without that pipe there is no safe order, so the job is not
+        // started at all.
         let mut ready = None;
         if self.interactive {
-            set_sigint(SIG_IGN);
             let mut ends = [0u32; 2];
-            if syscall3(SYS_PIPE, ends.as_mut_ptr() as usize, 0, 0) >= 0 {
-                ready = Some((ends[0] as usize, ends[1] as usize));
+            if syscall3(SYS_PIPE, ends.as_mut_ptr() as usize, 0, 0) < 0 {
+                writer.write_str("vish: cannot start job: pipe failed\r\n");
+                return Err(CANNOT_EXECUTE_STATUS);
             }
+            ready = Some((ends[0] as usize, ends[1] as usize));
+            set_sigint(SIG_IGN);
         }
         let pid = syscall3(SYS_FORK, 0, 0, 0);
         if pid < 0 {
@@ -355,14 +363,9 @@ impl Launcher for VibixLauncher {
             if self.interactive {
                 set_sigint(SIG_DFL);
                 syscall3(SYS_SETPGID, 0, self.job_pgid as usize, 0);
-                match ready {
-                    Some((read_end, write_end)) => {
-                        syscall3(SYS_CLOSE, read_end, 0, 0);
-                        syscall3(SYS_CLOSE, write_end, 0, 0);
-                    }
-                    // No pipe: hand over the terminal ourselves.
-                    None if self.job_pgid == 0 => set_foreground(syscall3(SYS_GETPID, 0, 0, 0) as u64),
-                    None => {}
+                if let Some((read_end, write_end)) = ready {
+                    syscall3(SYS_CLOSE, read_end, 0, 0);
+                    syscall3(SYS_CLOSE, write_end, 0, 0);
                 }
             }
             for movement in moves {
@@ -391,19 +394,12 @@ impl Launcher for VibixLauncher {
         if !self.interactive {
             return Ok(pid);
         }
-        match ready {
-            Some((read_end, write_end)) => {
-                // End of file: the child is set up (or already gone).
-                syscall3(SYS_CLOSE, write_end, 0, 0);
-                let mut byte = [0u8; 1];
-                while syscall3(SYS_READ, read_end, byte.as_mut_ptr() as usize, 1) == -EAGAIN {}
-                syscall3(SYS_CLOSE, read_end, 0, 0);
-            }
-            // Without the pipe, make sure the group exists before the
-            // next stage tries to join it.
-            None => {
-                syscall3(SYS_SETPGID, pid as usize, if self.job_pgid == 0 { pid } else { self.job_pgid } as usize, 0);
-            }
+        if let Some((read_end, write_end)) = ready {
+            // End of file: the child is set up (or already gone).
+            syscall3(SYS_CLOSE, write_end, 0, 0);
+            let mut byte = [0u8; 1];
+            while syscall3(SYS_READ, read_end, byte.as_mut_ptr() as usize, 1) == -EAGAIN {}
+            syscall3(SYS_CLOSE, read_end, 0, 0);
         }
         if self.job_pgid == 0 {
             self.job_pgid = pid;
