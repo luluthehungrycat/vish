@@ -46,6 +46,10 @@ const SYS_GETCWD: usize = 27;
 const SYS_GETPID: usize = 3;
 const SYS_IOCTL: usize = 34;
 const SYS_SETPGID: usize = 36;
+const SYS_SIGACTION: usize = 29;
+const SIGINT: usize = 2;
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
 /// ioctl request: make the group in the 4-byte argument the terminal's
 /// foreground group, which receives Ctrl-C (SIGINT).
 const TIOCSPGRP: usize = 0x5410;
@@ -219,24 +223,39 @@ fn set_foreground(pgid: u64) {
     syscall3(SYS_IOCTL, 0, TIOCSPGRP, raw.as_ptr() as usize);
 }
 
+/// Set the SIGINT disposition (VIBIX `struct sigaction`: handler, mask, flags).
+fn set_sigint(handler: u64) {
+    let action: [u64; 3] = [handler, 0, 0];
+    syscall3(SYS_SIGACTION, SIGINT, action.as_ptr() as usize, 0);
+}
+
 /// Starts programs with fork + exec and waits for exactly that child.
 ///
 /// Every pipeline is one job: its stages share a process group whose id is
 /// the first stage's PID, and that group is the terminal's foreground group
 /// while the job runs, so Ctrl-C interrupts every stage. The shell has a
 /// group of its own and takes the foreground back when the job is reaped.
+///
+/// Only a shell whose stdin is the terminal does this. A shell reading a pipe
+/// or file (`... | vish`) stays in the group it inherited, and so do its
+/// children, so a Ctrl-C aimed at the outer job reaches all of them.
 pub struct VibixLauncher {
+    interactive: bool,
     shell_pgid: u64,
     job_pgid: u64,
 }
 
 impl VibixLauncher {
-    /// Put the shell in its own process group and in the foreground.
+    /// On a terminal: put the shell in its own process group and in the
+    /// foreground.
     pub fn new() -> Self {
-        syscall3(SYS_SETPGID, 0, 0, 0);
+        let interactive = syscall3(SYS_ISATTY, 0, 0, 0) == 1;
         let shell_pgid = syscall3(SYS_GETPID, 0, 0, 0) as u64;
-        set_foreground(shell_pgid);
-        VibixLauncher { shell_pgid, job_pgid: 0 }
+        if interactive {
+            syscall3(SYS_SETPGID, 0, 0, 0);
+            set_foreground(shell_pgid);
+        }
+        VibixLauncher { interactive, shell_pgid, job_pgid: 0 }
     }
 }
 
@@ -246,7 +265,9 @@ impl Launcher for VibixLauncher {
     }
 
     fn end_job(&mut self) {
-        set_foreground(self.shell_pgid);
+        if self.interactive {
+            set_foreground(self.shell_pgid);
+        }
         self.job_pgid = 0;
     }
 
@@ -273,8 +294,19 @@ impl Launcher for VibixLauncher {
         let cannot_execute = format!("{}: cannot execute\r\n", name);
         let cannot_redirect = format!("{}: cannot set up redirection\r\n", name);
 
+        // Until the new job owns the terminal, the foreground group is the
+        // shell's, and the new child starts in it. A Ctrl-C in that window
+        // must not kill the shell: ignore SIGINT until the handoff (the
+        // keypress is lost instead). The child inherits the setting; exec
+        // resets it to the default.
+        if self.interactive {
+            set_sigint(SIG_IGN);
+        }
         let pid = syscall3(SYS_FORK, 0, 0, 0);
         if pid < 0 {
+            if self.interactive {
+                set_sigint(SIG_DFL);
+            }
             writer.write_str("vish: fork failed\r\n");
             return Err(CANNOT_EXECUTE_STATUS);
         }
@@ -283,9 +315,11 @@ impl Launcher for VibixLauncher {
             // first stage starts it) before anything else, and take the
             // foreground ourselves so a Ctrl-C right after fork already
             // reaches the job, not the shell. The parent does the same.
-            syscall3(SYS_SETPGID, 0, self.job_pgid as usize, 0);
-            if self.job_pgid == 0 {
-                set_foreground(syscall3(SYS_GETPID, 0, 0, 0) as u64);
+            if self.interactive {
+                syscall3(SYS_SETPGID, 0, self.job_pgid as usize, 0);
+                if self.job_pgid == 0 {
+                    set_foreground(syscall3(SYS_GETPID, 0, 0, 0) as u64);
+                }
             }
             for movement in moves {
                 if movement.source != movement.target
@@ -310,6 +344,9 @@ impl Launcher for VibixLauncher {
             child_exit(CANNOT_EXECUTE_STATUS);
         }
         let pid = pid as u64;
+        if !self.interactive {
+            return Ok(pid);
+        }
         if self.job_pgid == 0 {
             self.job_pgid = pid;
             syscall3(SYS_SETPGID, pid as usize, pid as usize, 0);
@@ -317,6 +354,9 @@ impl Launcher for VibixLauncher {
         } else {
             syscall3(SYS_SETPGID, pid as usize, self.job_pgid as usize, 0);
         }
+        // The job owns the terminal now; a SIGINT that reached the shell in
+        // the window was dropped at the last syscall return.
+        set_sigint(SIG_DFL);
         Ok(pid)
     }
 
