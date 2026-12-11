@@ -75,6 +75,7 @@ fn main() {
     let mut env: Vec<String> = env::vars()
         .map(|(k, v)| format!("{}={}", k, v))
         .collect();
+    let mut status = 0;
 
     // Welcome banner (quiet for now)
     // Main REPL loop
@@ -97,17 +98,19 @@ fn main() {
         // Record in history BEFORE parsing (so partial input is saved too)
         history.add(line.clone());
 
-        let pipeline = match parse::parse_line(trimmed) {
+        let pipeline = match parse::parse_line_with(trimmed, &|name| exec::parameter(&env, status, name)) {
             Ok(p) => p,
             Err(e) => {
                 let msg = format!("parse error: {}\r\n", e.message);
                 writer.write_str(&msg);
+                status = exec::UNSUPPORTED_SYNTAX_STATUS;
                 continue;
             }
         };
 
         // Execute (the "eval" part of REPL)
         let result = exec::execute(&pipeline, &mut env, &history, &mut writer);
+        status = result.exit_code;
 
         if result.should_exit {
             // Exit the shell

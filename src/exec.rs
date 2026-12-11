@@ -96,6 +96,12 @@ pub trait Launcher {
     /// exit status.
     fn wait(&mut self, pid: u64, writer: &mut dyn WriteStr) -> i32;
 
+    /// A pipeline (job) is about to start its stages.
+    fn begin_job(&mut self) {}
+
+    /// Every stage of the current job has been reaped (or never started).
+    fn end_job(&mut self) {}
+
     /// Create a pipe: `(read end, write end)`.
     fn pipe(&mut self) -> Result<(Fd, Fd), Errno>;
 
@@ -303,6 +309,19 @@ fn run_pipeline(
     env: &[String],
     writer: &mut dyn WriteStr,
 ) -> i32 {
+    launcher.begin_job();
+    let code = run_stages(launcher, commands, env, writer);
+    launcher.end_job();
+    code
+}
+
+/// Start the stages of one pipeline and reap them.
+fn run_stages(
+    launcher: &mut dyn Launcher,
+    commands: &[SimpleCommand],
+    env: &[String],
+    writer: &mut dyn WriteStr,
+) -> i32 {
     let mut started: Vec<Result<u64, i32>> = Vec::with_capacity(commands.len());
     let mut upstream: Option<Fd> = None;
 
@@ -494,6 +513,17 @@ fn cd_with_launcher(
     }
 }
 
+/// Value of shell parameter `name` for `$NAME` expansion: `?` is the last
+/// exit status, anything else an environment variable (None when unset).
+pub fn parameter(env: &[String], last_status: i32, name: &str) -> Option<String> {
+    if name == "?" {
+        return Some(alloc::format!("{}", last_status));
+    }
+    env.iter()
+        .find_map(|entry| entry.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+        .map(String::from)
+}
+
 /// Search path used when the environment has no `PATH`.
 pub const DEFAULT_PATH: &str = "/bin";
 
@@ -524,6 +554,15 @@ pub fn candidate_paths(name: &str, env: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameters_come_from_env_and_last_status() {
+        let env = alloc::vec![String::from("HOME=/root"), String::from("HOMEX=no")];
+        assert_eq!(parameter(&env, 127, "?").as_deref(), Some("127"));
+        assert_eq!(parameter(&env, 0, "HOME").as_deref(), Some("/root"));
+        assert_eq!(parameter(&env, 0, "HOM"), None);
+        assert_eq!(parameter(&env, 0, "NOPE"), None);
+    }
     use crate::io::StringWriter;
     use crate::parse::parse_line;
     use alloc::vec;
@@ -587,6 +626,8 @@ mod tests {
         missing: Vec<&'static str>,
         statuses: Vec<(&'static str, i32)>,
         envs: Vec<Vec<String>>,
+        /// ('b' | 'e', number of calls so far) for each begin_job/end_job.
+        jobs: Vec<(char, usize)>,
     }
 
     impl FakeOs {
@@ -600,6 +641,7 @@ mod tests {
                 missing: Vec::new(),
                 statuses: Vec::new(),
                 envs: Vec::new(),
+                jobs: Vec::new(),
             }
         }
 
@@ -654,6 +696,14 @@ mod tests {
             self.envs.push(env.to_vec());
             self.calls.push(Call::Spawn(argv.to_vec(), moves.to_vec(), pid));
             Ok(pid)
+        }
+
+        fn begin_job(&mut self) {
+            self.jobs.push(('b', self.calls.len()));
+        }
+
+        fn end_job(&mut self) {
+            self.jobs.push(('e', self.calls.len()));
         }
 
         fn wait(&mut self, pid: u64, _w: &mut dyn WriteStr) -> i32 {
@@ -770,6 +820,21 @@ mod tests {
         assert_eq!(result.exit_code, 3);
         assert!(os.calls.is_empty());
         assert_eq!(env, vec!["GREETING=hello  world"]);
+    }
+
+    #[test]
+    fn each_pipeline_is_one_job_around_all_its_spawns_and_waits() {
+        // The VIBIX launcher puts a job's stages in one process group and
+        // hands it the terminal; the job must open before the first pipe or
+        // spawn and close only after the last wait.
+        let mut env = Vec::new();
+        let mut os = FakeOs::new();
+        run_os("echo a | wc", &mut env, &mut os);
+        let total = os.calls.len();
+        assert_eq!(os.jobs, vec![('b', 0), ('e', total)]);
+        assert!(matches!(os.calls.last(), Some(Call::Wait(_))));
+        run_os("true", &mut env, &mut os);
+        assert_eq!(os.jobs.len(), 4, "a single command is a job too");
     }
 
     #[test]

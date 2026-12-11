@@ -11,6 +11,13 @@
 //!
 //! Single-quoted: literal, no escapes.
 //! Double-quoted: escapes for \\\", \\$, \\`, \\\\, \\n, \\t, \\r.
+//!
+//! Parameters (`parse_line_with` only): `$NAME`, `${NAME}` and `$?` expand
+//! outside single quotes. The result is never split into several words. An
+//! unquoted word that consists only of expansions and expands to nothing is
+//! dropped, as in POSIX shells (`echo $UNSET x` gets one argument); `""`
+//! keeps an empty argument. A `$` not followed by a name, `?` or `{` stays
+//! literal. `${` with a bad name or no `}` is a "bad substitution" error.
 
 use alloc::vec::Vec;
 use alloc::string::String;
@@ -73,21 +80,81 @@ enum Token {
     Word(String),
     Pipe,
     Redirect(RedirectKind),
+    /// A word made only of expansions that expanded to nothing.
+    Vanished,
     Newline,
     Eof,
 }
 
-struct Tokenizer {
+/// Looks up a parameter by name (`?` for the last exit status).
+pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+struct Tokenizer<'a> {
     chars: Vec<char>,
     pos: usize,
+    /// None: `$` is an ordinary character (plain `parse_line`).
+    lookup: Option<Lookup<'a>>,
 }
 
-impl Tokenizer {
-    fn new(input: &str) -> Self {
+fn is_name_start(c: char) -> bool {
+    c == '_' || c.is_ascii_alphabetic()
+}
+
+fn is_name_char(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric()
+}
+
+impl<'a> Tokenizer<'a> {
+    fn new(input: &str, lookup: Option<Lookup<'a>>) -> Self {
         Tokenizer {
             chars: input.chars().collect(),
             pos: 0,
+            lookup,
         }
+    }
+
+    /// At a `$`: expand a parameter into `word` and return true, or return
+    /// false (nothing consumed) when the `$` is literal.
+    fn expand(&mut self, word: &mut String) -> Result<bool, ParseError> {
+        let lookup = match self.lookup {
+            Some(lookup) => lookup,
+            None => return Ok(false),
+        };
+        let start = self.pos;
+        let name: String = match self.chars.get(start + 1).copied() {
+            Some('?') => {
+                self.pos += 2;
+                "?".into()
+            }
+            Some('{') => {
+                let mut end = start + 2;
+                while end < self.chars.len() && self.chars[end] != '}' {
+                    end += 1;
+                }
+                let name: String = self.chars[(start + 2).min(end)..end].iter().collect();
+                let valid = end < self.chars.len()
+                    && (name == "?"
+                        || (name.starts_with(is_name_start) && name.chars().all(is_name_char)));
+                if !valid {
+                    return Err(ParseError { message: "bad substitution".into(), offset: start });
+                }
+                self.pos = end + 1;
+                name
+            }
+            Some(c) if is_name_start(c) => {
+                let mut end = start + 1;
+                while end < self.chars.len() && is_name_char(self.chars[end]) {
+                    end += 1;
+                }
+                self.pos = end;
+                self.chars[start + 1..end].iter().collect()
+            }
+            _ => return Ok(false),
+        };
+        if let Some(value) = lookup(&name) {
+            word.push_str(&value);
+        }
+        Ok(true)
     }
 
     fn peek(&self) -> Option<char> {
@@ -110,9 +177,12 @@ impl Tokenizer {
         }
     }
 
-    /// Parse a word (unquoted, single-quoted, or double-quoted).
-    fn read_word(&mut self) -> Result<String, ParseError> {
+    /// Parse a word (unquoted, single-quoted, or double-quoted). None: the
+    /// word was only expansions and they expanded to nothing.
+    fn read_word(&mut self) -> Result<Option<String>, ParseError> {
         let mut word = String::new();
+        // Quotes or a literal character: the word survives even when empty.
+        let mut literal = false;
 
         loop {
             match self.peek() {
@@ -120,7 +190,9 @@ impl Tokenizer {
                     break;
                 }
                 Some(c) => match c {
+                    '$' if self.expand(&mut word)? => {}
                     '\'' => {
+                        literal = true;
                         self.advance(); // consume opening '
                         loop {
                             match self.advance() {
@@ -136,8 +208,12 @@ impl Tokenizer {
                         }
                     }
                     '"' => {
+                        literal = true;
                         self.advance(); // consume opening "
                         loop {
+                            if self.peek() == Some('$') && self.expand(&mut word)? {
+                                continue;
+                            }
                             match self.advance() {
                                 None => {
                                     return Err(ParseError {
@@ -177,6 +253,7 @@ impl Tokenizer {
                     }
                     '\\' => {
                         // Outside quotes: backslash escapes next character
+                        literal = true;
                         self.advance();
                         match self.advance() {
                             None => {
@@ -189,6 +266,7 @@ impl Tokenizer {
                         }
                     }
                     _ => {
+                        literal = true;
                         self.advance();
                         word.push(c);
                     }
@@ -196,7 +274,14 @@ impl Tokenizer {
             }
         }
 
-        Ok(word)
+        Ok(if literal || !word.is_empty() { Some(word) } else { None })
+    }
+
+    fn word_token(&mut self) -> Result<Token, ParseError> {
+        Ok(match self.read_word()? {
+            Some(word) => Token::Word(word),
+            None => Token::Vanished,
+        })
     }
 
     fn next_token(&mut self) -> Result<Token, ParseError> {
@@ -245,8 +330,7 @@ impl Tokenizer {
                         }
                     } else {
                         // Not a redirect, read as word
-                        let word = self.read_word()?;
-                        Ok(Token::Word(word))
+                        self.word_token()
                     }
                 }
                 '#' => {
@@ -258,10 +342,7 @@ impl Tokenizer {
                     }
                     Ok(Token::Newline)
                 }
-                _ => {
-                    let word = self.read_word()?;
-                    Ok(Token::Word(word))
-                }
+                _ => self.word_token(),
             },
         }
     }
@@ -270,8 +351,18 @@ impl Tokenizer {
 // ── Public API ───────────────────────────────────────────────────────────
 
 /// Parse a command line into a pipeline of commands (with redirections).
+/// `$` is literal; see `parse_line_with` for expansion.
 pub fn parse_line(input: &str) -> Result<Pipeline, ParseError> {
-    let mut tok = Tokenizer::new(input);
+    parse(Tokenizer::new(input, None))
+}
+
+/// Parse a command line, expanding `$NAME`, `${NAME}` and `$?` through
+/// `lookup` (an unset name expands to nothing).
+pub fn parse_line_with(input: &str, lookup: Lookup<'_>) -> Result<Pipeline, ParseError> {
+    parse(Tokenizer::new(input, Some(lookup)))
+}
+
+fn parse(mut tok: Tokenizer<'_>) -> Result<Pipeline, ParseError> {
     let mut pipeline = Pipeline {
         commands: Vec::new(),
     };
@@ -284,9 +375,16 @@ pub fn parse_line(input: &str) -> Result<Pipeline, ParseError> {
         let is_pipe = loop {
             match tok.next_token()? {
                 Token::Word(w) => argv.push(w),
+                Token::Vanished => {}
                 Token::Redirect(kind) => {
                     let target = match tok.next_token()? {
                         Token::Word(t) => t,
+                        Token::Vanished => {
+                            return Err(ParseError {
+                                message: "ambiguous redirect".into(),
+                                offset: tok.pos,
+                            });
+                        }
                         _ => {
                             return Err(ParseError {
                                 message: "expected filename after redirect".into(),
@@ -481,5 +579,63 @@ mod tests {
     fn test_comment() {
         let p = parse_line("echo hi # this is a comment").unwrap();
         assert_eq!(p.commands[0].argv, vec!["echo", "hi"]);
+    }
+
+    fn vars(name: &str) -> Option<String> {
+        match name {
+            "HOME" => Some("/home/user".into()),
+            "TWO" => Some("a b".into()),
+            "EMPTY" => Some(String::new()),
+            "?" => Some("1".into()),
+            _ => None,
+        }
+    }
+
+    fn argv_with(line: &str) -> Vec<String> {
+        parse_line_with(line, &vars).unwrap().commands[0].argv.clone()
+    }
+
+    #[test]
+    fn test_expansion_forms() {
+        assert_eq!(argv_with("echo $HOME ${HOME}/x $? ${?}"), vec!["echo", "/home/user", "/home/user/x", "1", "1"]);
+        assert_eq!(argv_with("echo \"$HOME\" pre$HOME"), vec!["echo", "/home/user", "pre/home/user"]);
+    }
+
+    #[test]
+    fn test_expansion_is_not_split_or_reparsed() {
+        // One word, and a value with `|` or `>` would stay text as well.
+        assert_eq!(argv_with("echo $TWO"), vec!["echo", "a b"]);
+    }
+
+    #[test]
+    fn test_quoting_stops_expansion() {
+        assert_eq!(argv_with("echo '$HOME' \\$HOME \"\\$HOME\""), vec!["echo", "$HOME", "$HOME", "$HOME"]);
+    }
+
+    #[test]
+    fn test_lone_dollar_is_literal() {
+        assert_eq!(argv_with("echo $ a$ $1 $-"), vec!["echo", "$", "a$", "$1", "$-"]);
+    }
+
+    #[test]
+    fn test_empty_expansions_vanish_unless_quoted() {
+        assert_eq!(argv_with("echo $UNSET $EMPTY x"), vec!["echo", "x"]);
+        assert_eq!(argv_with("echo \"$UNSET\" x"), vec!["echo", "", "x"]);
+        assert_eq!(argv_with("echo ''"), vec!["echo", ""]);
+    }
+
+    #[test]
+    fn test_bad_substitution_and_ambiguous_redirect() {
+        for line in ["echo ${", "echo ${HOME", "echo ${1x}", "echo ${}", "echo ${A-B}"] {
+            let error = parse_line_with(line, &vars).err().unwrap_or_else(|| panic!("{line} parsed"));
+            assert_eq!(error.message, "bad substitution", "{line}");
+        }
+        let error = parse_line_with("echo hi > $UNSET", &vars).err().unwrap();
+        assert_eq!(error.message, "ambiguous redirect");
+    }
+
+    #[test]
+    fn test_plain_parse_keeps_dollar() {
+        assert_eq!(parse_line("echo $HOME ${").unwrap().commands[0].argv, vec!["echo", "$HOME", "${"]);
     }
 }

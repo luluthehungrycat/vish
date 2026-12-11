@@ -30,6 +30,30 @@ on VIBIX. Key interfaces vish must conform to:
   before running the command. Input that is not a tty is read with `read_cooked_line`.
   Switch to raw BEFORE printing the prompt: a line typed the moment the prompt appears would otherwise be
   echoed by the cooked tty and again by `read_line` (seen as a double echo in the VIBIX acceptance run).
+- **Jobs and Ctrl-C**: when stdin is a terminal, `VibixLauncher::new` puts the shell in its own process
+  group (setpgid 36) and makes it the terminal's foreground group (ioctl TIOCSPGRP 0x5410); a shell
+  reading a pipe or file stays in its inherited group and makes no groups, and so does a terminal shell
+  that is a later stage of a foreground job (`yes | vish < /dev/ttyS0`: its group is the foreground one
+  and it does not lead it; leaving would strand `yes` behind a dead foreground group). A terminal shell
+  that leads a pipeline (`vish > /dev/ttyS0 | yes`) looks like one started alone and does make groups:
+  Ctrl-C reaches only its own jobs, and `yes` runs on until the nested shell exits, after which Ctrl-C
+  ends it. If the readiness pipe (below) cannot be created, the job is not started (status 126). If the
+  first stage dies before it makes the group (EOF without `getpgid(pid) == pid`), the job has no group
+  yet and the next stage starts it and gets the terminal. Each pipeline is one job
+  (`Launcher::begin_job`/`end_job` around `run_stages`): every stage joins the first stage's group. SIGINT is
+  ignored in the shell from fork until its handoff, so a Ctrl-C in that window is dropped rather than
+  killing the shell. The child inherits that, so it restores the default and joins the group before
+  anything else, then closes a readiness pipe; only at its end of file does the shell make the group
+  foreground (VIBIX drops a SIGINT that is pending while ignored at the next syscall entry, so the
+  group must not be foreground while a member still ignores it). The shell takes the foreground back once all stages
+  are reaped. A Ctrl-C that comes before a later stage is even forked misses that stage (as in any
+  POSIX shell).
+  Ctrl-C therefore kills every stage (status 130) and leaves the shell running. No job control
+  (`&`, `fg`, `bg`, Ctrl-Z): see the VIBIX ROADMAP for why it is deferred.
+- **Parameters**: `parse_line_with` expands `$NAME`, `${NAME}` and `$?` (via `exec::parameter`) outside
+  single quotes while it tokenizes, so a value is never split or re-parsed. A word made only of
+  expansions that expand to nothing is dropped; `""` keeps an empty argument. No `$(...)`, `$1`,
+  `${X:-y}` or globbing: `${` forms other than a name are a "bad substitution" parse error (status 2).
 
 Reference files to consult (read-only):
 - `SYSCALL.md` — full syscall ABI specification
@@ -75,8 +99,7 @@ You may freely **read** files in sibling repos to understand:
 ```
 src/
 ├── core/           # Platform-independent shell core (Rust)
-│   ├── parse.rs    # Command line parsing (quotes, escapes, pipes, redirections)
-│   ├── expand.rs   # Variable expansion ($VAR, $(), etc.)
+│   ├── parse.rs    # Command line parsing (quotes, escapes, $NAME/${NAME}/$? expansion, pipes, redirections)
 │   ├── job.rs      # Job control (foreground, background, process groups)
 │   ├── builtins/   # Built-in commands (cd, export, echo, etc.)
 │   ├── readline.rs # Line editing with history

@@ -9,8 +9,8 @@ The VIBIX kernel already has `vibix_shell.inc` — an interactive serial shell c
 - **Standalone binary** — launched by VIBIT (PID 1 init) as a proper userspace process
 - **Cross-platform** — same shell code runs on Linux for fast iteration and testing
 - **Pipes and redirection** — `cmd1 | cmd2 > file`
-- **Job control** — `&`, `fg`, `bg`, `jobs`
-- **Environment variables** — `$PATH`, `$HOME`, `export`
+- **Ctrl-C per job** — every stage of the foreground pipeline is interrupted (job control with `&`, `fg`, `bg` is a later goal). Exception, as in other job-control shells: an interactive `vish` that leads a pipeline (`vish > /dev/ttyS0 | yes`) runs its own jobs in their own groups, so Ctrl-C at its prompt reaches only those; the rest of the pipeline ends with Ctrl-C once it exits
+- **Environment variables** — `$NAME`, `${NAME}`, `$?`, `export`
 - **Scripting** — `vish script.vsh` or `#!/usr/bin/vish`
 - **bash-compatible subset** — long-term goal for script portability
 

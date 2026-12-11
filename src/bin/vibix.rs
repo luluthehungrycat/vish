@@ -69,7 +69,8 @@ extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *co
     writer.write_str("vish -- VIBIX SHell\r\n\r\n");
     let mut history = History::new(32);
     let mut env: Vec<String> = unsafe { read_envp(envp) };
-    let mut launcher = process::VibixLauncher;
+    let mut launcher = process::VibixLauncher::new();
+    let mut status = 0;
     let mut terminal = process::Terminal::open();
 
     loop {
@@ -101,16 +102,18 @@ extern "C" fn vibix_main(_argc: usize, _argv: *const *const u8, envp: *const *co
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
         history.add(line.clone());
-        let pipeline = match parse::parse_line(trimmed) {
+        let pipeline = match parse::parse_line_with(trimmed, &|name| exec::parameter(&env, status, name)) {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 writer.write_str("parse error: ");
                 writer.write_str(&error.message);
                 writer.write_str("\r\n");
+                status = exec::UNSUPPORTED_SYNTAX_STATUS;
                 continue;
             }
         };
         let result = exec::execute_with(&pipeline, &mut env, &history, &mut writer, Some(&mut launcher));
+        status = result.exit_code;
         if result.should_exit { runtime::syscall_exit(result.exit_code); }
     }
 }
