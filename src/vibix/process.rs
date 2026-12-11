@@ -35,6 +35,7 @@ const SYS_EXEC: usize = 9;
 const SYS_WAITPID: usize = 10;
 const SYS_OPEN: usize = 12;
 const SYS_CLOSE: usize = 13;
+const SYS_READ: usize = 14;
 const SYS_DUP: usize = 18;
 const SYS_DUP2: usize = 19;
 const SYS_PIPE: usize = 20;
@@ -46,12 +47,14 @@ const SYS_GETCWD: usize = 27;
 const SYS_GETPID: usize = 3;
 const SYS_IOCTL: usize = 34;
 const SYS_SETPGID: usize = 36;
+const SYS_GETPGID: usize = 37;
 const SYS_SIGACTION: usize = 29;
 const SIGINT: usize = 2;
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
 /// ioctl request: make the group in the 4-byte argument the terminal's
 /// foreground group, which receives Ctrl-C (SIGINT).
+const TIOCGPGRP: usize = 0x540F;
 const TIOCSPGRP: usize = 0x5410;
 
 const ENOENT: isize = 2;
@@ -218,6 +221,15 @@ impl CVector {
 
 /// Make `pgid` the terminal's foreground group. Errors are ignored: fd 0 may
 /// not be a terminal, and a group whose members all exited is refused.
+/// The terminal's foreground process group (0 = none set).
+fn foreground() -> u64 {
+    let mut raw = [0u8; 4];
+    if syscall3(SYS_IOCTL, 0, TIOCGPGRP, raw.as_mut_ptr() as usize) < 0 {
+        return 0;
+    }
+    u32::from_ne_bytes(raw) as u64
+}
+
 fn set_foreground(pgid: u64) {
     let raw = (pgid as u32).to_ne_bytes();
     syscall3(SYS_IOCTL, 0, TIOCSPGRP, raw.as_ptr() as usize);
@@ -236,9 +248,12 @@ fn set_sigint(handler: u64) {
 /// while the job runs, so Ctrl-C interrupts every stage. The shell has a
 /// group of its own and takes the foreground back when the job is reaped.
 ///
-/// Only a shell whose stdin is the terminal does this. A shell reading a pipe
-/// or file (`... | vish`) stays in the group it inherited, and so do its
-/// children, so a Ctrl-C aimed at the outer job reaches all of them.
+/// Only a shell whose stdin is the terminal does this, and only if it is not
+/// a later member of another shell's foreground job. A shell reading a pipe
+/// or file (`... | vish`), or a terminal shell in such a job
+/// (`yes | vish < /dev/ttyS0`), stays in the group it inherited, and so do
+/// its children, so a Ctrl-C aimed at the outer job reaches all of them and
+/// the outer shell gets the terminal back.
 pub struct VibixLauncher {
     interactive: bool,
     shell_pgid: u64,
@@ -249,8 +264,15 @@ impl VibixLauncher {
     /// On a terminal: put the shell in its own process group and in the
     /// foreground.
     pub fn new() -> Self {
-        let interactive = syscall3(SYS_ISATTY, 0, 0, 0) == 1;
         let shell_pgid = syscall3(SYS_GETPID, 0, 0, 0) as u64;
+        // A shell that leads its group (started alone by a shell) or whose
+        // group is not the foreground one (started by VIBIT) manages jobs.
+        // A later stage of a foreground pipeline does not: moving out of
+        // that group would leave the earlier stages behind a foreground
+        // group that dies with this shell.
+        let inherited = syscall3(SYS_GETPGID, 0, 0, 0) as u64;
+        let interactive = syscall3(SYS_ISATTY, 0, 0, 0) == 1
+            && (inherited == shell_pgid || foreground() != inherited);
         if interactive {
             syscall3(SYS_SETPGID, 0, 0, 0);
             set_foreground(shell_pgid);
@@ -296,14 +318,29 @@ impl Launcher for VibixLauncher {
 
         // Until the new job owns the terminal, the foreground group is the
         // shell's, and the new child starts in it. A Ctrl-C in that window
-        // must not kill the shell: ignore SIGINT until the handoff (the
-        // keypress is lost instead). The child inherits the setting; exec
-        // resets it to the default.
+        // must not kill the shell: ignore SIGINT until the handoff. The
+        // child restores the default first thing, so it can always be
+        // interrupted (in the shell's group it is part of the job anyway).
+        //
+        // The kernel drops a SIGINT that is pending while it is ignored at
+        // the next syscall entry, so the child must not be in the
+        // foreground group before its default is back. A pipe orders that:
+        // the child restores SIGINT, joins the group and closes its end;
+        // only then (end of file) does the shell hand over the terminal.
+        let mut ready = None;
         if self.interactive {
             set_sigint(SIG_IGN);
+            let mut ends = [0u32; 2];
+            if syscall3(SYS_PIPE, ends.as_mut_ptr() as usize, 0, 0) >= 0 {
+                ready = Some((ends[0] as usize, ends[1] as usize));
+            }
         }
         let pid = syscall3(SYS_FORK, 0, 0, 0);
         if pid < 0 {
+            if let Some((read_end, write_end)) = ready {
+                syscall3(SYS_CLOSE, read_end, 0, 0);
+                syscall3(SYS_CLOSE, write_end, 0, 0);
+            }
             if self.interactive {
                 set_sigint(SIG_DFL);
             }
@@ -311,14 +348,21 @@ impl Launcher for VibixLauncher {
             return Err(CANNOT_EXECUTE_STATUS);
         }
         if pid == 0 {
-            // Child: no allocation from here on. Join the job's group (the
-            // first stage starts it) before anything else, and take the
-            // foreground ourselves so a Ctrl-C right after fork already
-            // reaches the job, not the shell. The parent does the same.
+            // Child: no allocation from here on. Restore SIGINT, join the
+            // job's group (the first stage starts it), then tell the shell.
+            // Until then the job's group is not the foreground one, so no
+            // Ctrl-C can reach this child while it still ignores SIGINT.
             if self.interactive {
+                set_sigint(SIG_DFL);
                 syscall3(SYS_SETPGID, 0, self.job_pgid as usize, 0);
-                if self.job_pgid == 0 {
-                    set_foreground(syscall3(SYS_GETPID, 0, 0, 0) as u64);
+                match ready {
+                    Some((read_end, write_end)) => {
+                        syscall3(SYS_CLOSE, read_end, 0, 0);
+                        syscall3(SYS_CLOSE, write_end, 0, 0);
+                    }
+                    // No pipe: hand over the terminal ourselves.
+                    None if self.job_pgid == 0 => set_foreground(syscall3(SYS_GETPID, 0, 0, 0) as u64),
+                    None => {}
                 }
             }
             for movement in moves {
@@ -347,12 +391,23 @@ impl Launcher for VibixLauncher {
         if !self.interactive {
             return Ok(pid);
         }
+        match ready {
+            Some((read_end, write_end)) => {
+                // End of file: the child is set up (or already gone).
+                syscall3(SYS_CLOSE, write_end, 0, 0);
+                let mut byte = [0u8; 1];
+                while syscall3(SYS_READ, read_end, byte.as_mut_ptr() as usize, 1) == -EAGAIN {}
+                syscall3(SYS_CLOSE, read_end, 0, 0);
+            }
+            // Without the pipe, make sure the group exists before the
+            // next stage tries to join it.
+            None => {
+                syscall3(SYS_SETPGID, pid as usize, if self.job_pgid == 0 { pid } else { self.job_pgid } as usize, 0);
+            }
+        }
         if self.job_pgid == 0 {
             self.job_pgid = pid;
-            syscall3(SYS_SETPGID, pid as usize, pid as usize, 0);
             set_foreground(pid);
-        } else {
-            syscall3(SYS_SETPGID, pid as usize, self.job_pgid as usize, 0);
         }
         // The job owns the terminal now; a SIGINT that reached the shell in
         // the window was dropped at the last syscall return.

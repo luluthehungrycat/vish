@@ -32,11 +32,15 @@ on VIBIX. Key interfaces vish must conform to:
   echoed by the cooked tty and again by `read_line` (seen as a double echo in the VIBIX acceptance run).
 - **Jobs and Ctrl-C**: when stdin is a terminal, `VibixLauncher::new` puts the shell in its own process
   group (setpgid 36) and makes it the terminal's foreground group (ioctl TIOCSPGRP 0x5410); a shell
-  reading a pipe or file stays in its inherited group and makes no groups. Each pipeline is one job
-  (`Launcher::begin_job`/`end_job` around `run_stages`): every stage joins the first stage's group, child
-  and parent both call setpgid, and both the first child and the shell set the foreground. SIGINT is
-  ignored from fork until the shell's handoff, so a Ctrl-C in that window is dropped rather than killing
-  the shell (exec resets the child's disposition). The shell takes the foreground back once all stages
+  reading a pipe or file stays in its inherited group and makes no groups, and so does a terminal shell
+  that is a later stage of a foreground job (`yes | vish < /dev/ttyS0`: its group is the foreground one
+  and it does not lead it; leaving would strand `yes` behind a dead foreground group). Each pipeline is one job
+  (`Launcher::begin_job`/`end_job` around `run_stages`): every stage joins the first stage's group. SIGINT is
+  ignored in the shell from fork until its handoff, so a Ctrl-C in that window is dropped rather than
+  killing the shell. The child inherits that, so it restores the default and joins the group before
+  anything else, then closes a readiness pipe; only at its end of file does the shell make the group
+  foreground (VIBIX drops a SIGINT that is pending while ignored at the next syscall entry, so the
+  group must not be foreground while a member still ignores it). The shell takes the foreground back once all stages
   are reaped. A Ctrl-C that comes before a later stage is even forked misses that stage (as in any
   POSIX shell).
   Ctrl-C therefore kills every stage (status 130) and leaves the shell running. No job control
